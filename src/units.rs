@@ -1,21 +1,26 @@
 //! 单元（Unit）：零部件行为抽象与具体实现。
 
+pub mod external;
 pub mod rotational;
 pub mod signal;
 pub mod spatial;
 pub mod transmission;
 
+use std::sync::Arc;
+
 use smallvec::SmallVec;
 
+use crate::modules::ExecutionModeDesc;
 use crate::payload::{PortPayload, PortPayloads};
 use crate::spatial::{Frame, SpatialJointDesc};
-use crate::types::{NodeId, PortDescriptor, PortId};
+use crate::types::{ModuleMetadata, NodeId, PortDescriptor, PortId};
 
 /// 单元在图中的实例化节点：世代 ID、孵化出的端口，以及行为实现。
+#[derive(Clone)]
 pub struct Node {
     pub id: NodeId,
     pub ports: SmallVec<[PortId; 8]>,
-    pub unit: Box<dyn VehicleUnit>,
+    pub unit: Arc<dyn VehicleUnit>,
 }
 
 /// 单元运行时上下文：以只读方式暴露所属节点的端口表与载荷表。
@@ -88,11 +93,23 @@ pub enum RotationalConstraint {
 /// 零部件单元的统一特征。
 ///
 /// 单元只声明自身的端口能力，不感知图结构；连接关系与合法性由 `VehicleTopology` 维护。
+/// 拓扑分支共享同一实例的行为与配置。用于分支的自定义单元不得用内部可变性
+/// 存储仿真状态；状态应放在各仿真器独立的端口载荷中。
 pub trait VehicleUnit: Send + Sync {
     /// 声明端口列表与容量限制。
     ///
     /// 在实例化时调用，允许按配置动态生成端口，例如低级引擎输出为 1、高级引擎输出为 N。
     fn port_descriptors(&self) -> SmallVec<[PortDescriptor; 8]>;
+
+    /// 模块随编译计划暴露的元数据；内置单元默认不暴露。
+    fn module_metadata(&self) -> Option<ModuleMetadata> {
+        None
+    }
+
+    /// 模块实例可选的执行模式；默认无显式模式，编译期使用元数据执行类别。
+    fn module_modes(&self) -> SmallVec<[ExecutionModeDesc; 4]> {
+        SmallVec::new()
+    }
 
     /// 旋转部件的转动惯量，非旋转单元保持默认值 0。
     fn rotational_inertia(&self) -> f32 {

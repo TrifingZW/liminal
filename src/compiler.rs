@@ -3,12 +3,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
+use slotmap::Key;
 use smallvec::{SmallVec, smallvec};
 
 use crate::payload::{PortPayload, PortPayloads};
 use crate::spatial::{Frame, SpatialJointDesc};
 use crate::topology::VehicleTopology;
-use crate::types::{EdgeId, NodeId, PortDomain, PortId};
+use crate::types::{EdgeId, ExecutionClass, ModuleMetadata, NodeId, PortDomain, PortId};
 
 /// 拓扑编译失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,24 @@ pub enum CompileError {
     /// 空间连接未连接到根节点，无法纳入运动学树。
     SpatialDisconnected {
         ports: SmallVec<[PortId; 8]>,
+    },
+    /// 模块声明的执行模式均不满足连接或能力条件。
+    ModeUnresolved {
+        node: NodeId,
+        module_type: u64,
+        mode_ids: SmallVec<[u32; 4]>,
+    },
+    /// 模块有多个同等特异度与优先级的候选执行模式。
+    ModeAmbiguous {
+        node: NodeId,
+        module_type: u64,
+        mode_ids: SmallVec<[u32; 4]>,
+    },
+    /// 同一非零稳定 ID 被多个模块实例占用。
+    DuplicateStableId {
+        stable_id: u64,
+        first: NodeId,
+        second: NodeId,
     },
 }
 
@@ -44,6 +63,33 @@ impl fmt::Display for CompileError {
                 ports,
             } => {
                 write!(f, "空间连接未连接到根节点：{ports:?}")
+            }
+            Self::ModeUnresolved {
+                node,
+                module_type,
+                mode_ids,
+            } => {
+                write!(
+                    f,
+                    "模块执行模式无法解析：节点 {node:?} 类型 {module_type} 候选模式 {mode_ids:?}"
+                )
+            }
+            Self::ModeAmbiguous {
+                node,
+                module_type,
+                mode_ids,
+            } => {
+                write!(
+                    f,
+                    "模块执行模式存在歧义：节点 {node:?} 类型 {module_type} 候选模式 {mode_ids:?}"
+                )
+            }
+            Self::DuplicateStableId {
+                stable_id,
+                first,
+                second,
+            } => {
+                write!(f, "稳定 ID {stable_id} 重复：节点 {first:?} 与 {second:?}")
             }
         }
     }
@@ -124,12 +170,50 @@ impl SpatialLink {
     }
 }
 
+/// 编译计划中的模块实例元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledModule {
+    node: NodeId,
+    metadata: ModuleMetadata,
+    ports: SmallVec<[PortId; 8]>,
+    mode_id: u32,
+    class_mask: u32,
+}
+
+impl CompiledModule {
+    /// 运行态节点。
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// 模块元数据。
+    pub fn metadata(&self) -> ModuleMetadata {
+        self.metadata
+    }
+
+    /// 节点端口，按声明顺序。
+    pub fn ports(&self) -> &[PortId] {
+        &self.ports
+    }
+
+    /// 解析出的执行模式 ID；0 表示未声明显式模式。
+    pub fn mode_id(&self) -> u32 {
+        self.mode_id
+    }
+
+    /// 解析出的执行类别位掩码；未声明模式时为 `1 << execution_class`。
+    pub fn class_mask(&self) -> u32 {
+        self.class_mask
+    }
+}
+
 /// 拓扑编译产物：运行态使用的扁平化执行数据。
 #[derive(Debug, Default)]
 pub struct CompiledVehicle {
     signal_plan: Vec<(PortId, PortId)>,
     drivetrain_islands: Vec<DrivetrainIsland>,
     spatial_links: Vec<SpatialLink>,
+    modules: Vec<CompiledModule>,
 }
 
 impl CompiledVehicle {
@@ -146,6 +230,11 @@ impl CompiledVehicle {
     /// 空间域的运动学树连接。
     pub fn spatial_links(&self) -> &[SpatialLink] {
         &self.spatial_links
+    }
+
+    /// 暴露元数据的模块实例（当前为外部模块）。
+    pub fn modules(&self) -> &[CompiledModule] {
+        &self.modules
     }
 
     /// 按指令表同步一轮信号载荷。
@@ -166,15 +255,130 @@ impl CompiledVehicle {
 /// 将动力链打包为可独立求解的岛；空间域从底盘出发生成运动学树，
 /// 并沿挂载位姿链推导每个子节点的静止位形。
 pub fn compile(topology: &VehicleTopology) -> Result<CompiledVehicle, CompileError> {
+    compile_with_capabilities(topology, 0)
+}
+
+/// 在给定宿主能力位下将拓扑编译为运行态执行数据。
+///
+/// 能力位参与外部模块的执行模式解析；`capabilities` 为 0 等价于不声明任何能力。
+pub fn compile_with_capabilities(
+    topology: &VehicleTopology,
+    capabilities: u64,
+) -> Result<CompiledVehicle, CompileError> {
     let signal_plan = compile_signal_plan(topology)?;
     let drivetrain_islands = compile_drivetrain_islands(topology);
     let spatial_links = compile_spatial_tree(topology)?;
+    let modules = compile_modules(topology, capabilities)?;
 
     Ok(CompiledVehicle {
         signal_plan,
         drivetrain_islands,
         spatial_links,
+        modules,
     })
+}
+
+fn compile_modules(
+    topology: &VehicleTopology,
+    capabilities: u64,
+) -> Result<Vec<CompiledModule>, CompileError> {
+    let mut seen_stable: HashMap<u64, NodeId> = HashMap::new();
+    let mut modules = Vec::new();
+    for (node, entry) in topology.nodes().iter() {
+        let Some(metadata) = entry.unit.module_metadata() else {
+            continue;
+        };
+        if metadata.stable_id != 0 {
+            if let Some(&first) = seen_stable.get(&metadata.stable_id) {
+                return Err(CompileError::DuplicateStableId {
+                    stable_id: metadata.stable_id,
+                    first,
+                    second: node,
+                });
+            }
+            seen_stable.insert(metadata.stable_id, node);
+        }
+
+        let modes = entry.unit.module_modes();
+        let (metadata, mode_id, class_mask) = if modes.is_empty() {
+            let class_mask = 1u32 << metadata.execution_class.as_u32();
+            (metadata, 0, class_mask)
+        } else {
+            resolve_mode(topology, node, &entry.ports, metadata, &modes, capabilities)?
+        };
+        modules.push(CompiledModule {
+            node,
+            metadata,
+            ports: entry.ports.clone(),
+            mode_id,
+            class_mask,
+        });
+    }
+    // 稳定 ID 优先；未分配稳定 ID 时用运行态节点做次序，避免编辑顺序改变计划。
+    modules.sort_by_key(|module| (module.metadata.stable_id, module.node.data().as_ffi()));
+    Ok(modules)
+}
+
+/// 按连接端口与宿主能力解析执行模式，特异度优先于优先级，平局视为歧义。
+fn resolve_mode(
+    topology: &VehicleTopology,
+    node: NodeId,
+    ports: &[PortId],
+    mut metadata: ModuleMetadata,
+    modes: &[crate::modules::ExecutionModeDesc],
+    capabilities: u64,
+) -> Result<(ModuleMetadata, u32, u32), CompileError> {
+    let connected: SmallVec<[usize; 8]> = ports
+        .iter()
+        .enumerate()
+        .filter(|&(_, &port)| {
+            topology.ports().get(port).is_some_and(|entry| !entry.connected_edges.is_empty())
+        })
+        .map(|(index, _)| index)
+        .collect();
+
+    let candidates: SmallVec<[&crate::modules::ExecutionModeDesc; 4]> = modes
+        .iter()
+        .filter(|mode| {
+            mode.required_capabilities & !capabilities == 0
+                && mode.required_ports.iter().all(|port| connected.contains(port))
+                && mode.forbidden_ports.iter().all(|port| !connected.contains(port))
+        })
+        .collect();
+    let Some(max_specificity) = candidates.iter().map(|mode| mode.required_ports.len()).max()
+    else {
+        return Err(CompileError::ModeUnresolved {
+            node,
+            module_type: metadata.module_type,
+            mode_ids: modes.iter().map(|mode| mode.mode_id).collect(),
+        });
+    };
+    let top_specificity: SmallVec<[&crate::modules::ExecutionModeDesc; 4]> = candidates
+        .into_iter()
+        .filter(|mode| mode.required_ports.len() == max_specificity)
+        .collect();
+    let max_priority =
+        top_specificity.iter().map(|mode| mode.priority).max().expect("候选集合非空");
+    let tied: SmallVec<[&crate::modules::ExecutionModeDesc; 4]> =
+        top_specificity.into_iter().filter(|mode| mode.priority == max_priority).collect();
+    if tied.len() > 1 {
+        return Err(CompileError::ModeAmbiguous {
+            node,
+            module_type: metadata.module_type,
+            mode_ids: tied.iter().map(|mode| mode.mode_id).collect(),
+        });
+    }
+
+    let mode = tied[0];
+    let Some(execution_class) = ExecutionClass::from_u32(mode.class_mask.trailing_zeros()) else {
+        return Err(CompileError::ModeUnresolved {
+            node,
+            module_type: metadata.module_type,
+            mode_ids: smallvec![mode.mode_id],
+        });
+    };
+    metadata.execution_class = execution_class;
+    Ok((metadata, mode.mode_id, mode.class_mask))
 }
 
 fn compile_signal_plan(topology: &VehicleTopology) -> Result<Vec<(PortId, PortId)>, CompileError> {

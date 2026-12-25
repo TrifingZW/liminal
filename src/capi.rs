@@ -9,18 +9,24 @@
 // 安全契约统一见模块文档与适配契约：所有 extern "C" 函数要求有效句柄与独占访问。
 #![allow(clippy::missing_safety_doc)]
 
+use std::ffi::c_char;
 use std::ptr;
 use std::slice;
 
 use slotmap::{Key, KeyData};
 use smallvec::SmallVec;
 
+use crate::modules::{ExecutionModeDesc, ModeRegisterError, ModuleTypeDesc, ModuleTypeRegistry};
 use crate::payload::PortPayload;
-use crate::simulator::Simulator;
+use crate::simulator::{InheritError, Simulator};
 use crate::spatial::{Frame, SpatialJointDesc};
+use crate::state::{export_state, import_state};
 use crate::tire::{TireConstraint, TireForces, TireModel, WheelMotion};
 use crate::topology::VehicleTopology;
-use crate::types::{ConnectError, EdgeId, NodeId, PortId};
+use crate::types::{
+    ConnectError, EdgeId, ExecutionClass, NodeId, PortDescriptor, PortDirection, PortDomain, PortId,
+};
+use crate::units::external::ExternalModule;
 use crate::units::rotational::{
     Axle, Differential, Engine, EngineParameters, TorqueCurvePoint, Wheel,
 };
@@ -124,6 +130,8 @@ pub enum LiminalStatus {
     WrongPayload = 9,
     IndexOutOfRange = 10,
     InvalidArgument = 11,
+    ModuleTypeNotFound = 12,
+    InvalidState = 13,
 }
 
 /// 空间关节类型。
@@ -233,8 +241,53 @@ pub struct LiminalSignalOp {
     pub target_port: u64,
 }
 
-/// C ABI 版本：布局或语义发生不兼容变更时递增。
-pub const LIMINAL_ABI_VERSION: u32 = 3;
+/// 外部模块端口描述。
+///
+/// `domain`：0 = Rotational1D，1 = Spatial6DoF，2 = SignalScalar，3 = FluidFuel。
+/// `direction`：0 = Input，1 = Output，2 = Bidirectional。
+/// `max_connections` 须在 1..=64；外部模块最多 64 个端口。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiminalPortDescriptor {
+    pub domain: i32,
+    pub direction: i32,
+    pub max_connections: usize,
+}
+
+/// 编译计划中的模块实例元数据。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiminalModuleInfo {
+    pub node: u64,
+    pub module_type: u64,
+    pub stable_id: u64,
+    pub execution_class: u32,
+    pub port_count: usize,
+}
+
+/// 模块执行模式描述。
+///
+/// `required_ports` / `forbidden_ports` 指向模块类型声明顺序的端口索引数组；
+/// 指针仅在注册调用期间读取。`mode_id` 非零，`class_mask` 为执行类别位掩码（仅 0..=7 位）。
+///
+/// 64 位布局：`required_capabilities` 偏移 0，`required_ports` 8，
+/// `required_port_count` 16，`forbidden_ports` 24，`forbidden_port_count` 32，
+/// `mode_id` 40，`priority` 44，`class_mask` 48，结构体大小 56 字节。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LiminalModeDescriptor {
+    pub required_capabilities: u64,
+    pub required_ports: *const u32,
+    pub required_port_count: usize,
+    pub forbidden_ports: *const u32,
+    pub forbidden_port_count: usize,
+    pub mode_id: u32,
+    pub priority: i32,
+    pub class_mask: u32,
+}
+
+/// C ABI 版本：宿主所需符号、布局或语义发生不兼容变更时递增。
+pub const LIMINAL_ABI_VERSION: u32 = 7;
 
 /// 返回 C ABI 版本，供宿主在初始化时校验头文件与静态库是否匹配。
 #[unsafe(no_mangle)]
@@ -245,6 +298,8 @@ pub extern "C" fn liminal_abi_version() -> u32 {
 /// 不透明载具句柄。
 pub struct LiminalVehicle {
     simulator: Simulator,
+    module_types: ModuleTypeRegistry,
+    last_error: String,
 }
 
 impl From<ConnectError> for LiminalStatus {
@@ -262,6 +317,101 @@ impl From<ConnectError> for LiminalStatus {
             ConnectError::SelfConnectionNotAllowed => Self::SelfConnection,
         }
     }
+}
+
+fn port_domain_from_ffi(value: i32) -> Option<PortDomain> {
+    match value {
+        0 => Some(PortDomain::Rotational1D),
+        1 => Some(PortDomain::Spatial6DoF),
+        2 => Some(PortDomain::SignalScalar),
+        3 => Some(PortDomain::FluidFuel),
+        _ => None,
+    }
+}
+
+fn port_direction_from_ffi(value: i32) -> Option<PortDirection> {
+    match value {
+        0 => Some(PortDirection::Input),
+        1 => Some(PortDirection::Output),
+        2 => Some(PortDirection::Bidirectional),
+        _ => None,
+    }
+}
+
+fn execution_class_from_ffi(value: i32) -> Option<ExecutionClass> {
+    u32::try_from(value).ok().and_then(ExecutionClass::from_u32)
+}
+
+unsafe fn parse_port_indices(ports: *const u32, count: usize) -> Result<Vec<usize>, LiminalStatus> {
+    if count > 64 {
+        return Err(LiminalStatus::InvalidArgument);
+    }
+    if count > 0 && ports.is_null() {
+        return Err(LiminalStatus::InvalidArgument);
+    }
+    let ports = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(ports, count) }
+    };
+    ports
+        .iter()
+        .map(|&index| usize::try_from(index).map_err(|_| LiminalStatus::InvalidArgument))
+        .collect()
+}
+
+fn finish_compile(
+    vehicle: &mut LiminalVehicle,
+    result: Result<(), crate::compiler::CompileError>,
+) -> LiminalStatus {
+    match result {
+        Ok(()) => {
+            vehicle.last_error.clear();
+            LiminalStatus::Ok
+        }
+        Err(error) => {
+            vehicle.last_error = error.to_string();
+            LiminalStatus::CompileFailed
+        }
+    }
+}
+
+unsafe fn parse_port_descriptors(
+    descriptors: *const LiminalPortDescriptor,
+    descriptor_count: usize,
+) -> Result<Vec<PortDescriptor>, LiminalStatus> {
+    if descriptor_count > 64 {
+        return Err(LiminalStatus::InvalidArgument);
+    }
+    if descriptor_count > 0 && descriptors.is_null() {
+        return Err(LiminalStatus::InvalidArgument);
+    }
+
+    let descriptors = if descriptor_count == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(descriptors, descriptor_count) }
+    };
+
+    let mut ports = Vec::with_capacity(descriptors.len());
+    for (index, descriptor) in descriptors.iter().enumerate() {
+        let Some(domain) = port_domain_from_ffi(descriptor.domain) else {
+            return Err(LiminalStatus::InvalidArgument);
+        };
+        let Some(direction) = port_direction_from_ffi(descriptor.direction) else {
+            return Err(LiminalStatus::InvalidArgument);
+        };
+        if descriptor.max_connections == 0 || descriptor.max_connections > 64 {
+            return Err(LiminalStatus::InvalidArgument);
+        }
+        ports.push(PortDescriptor {
+            name: format!("port{index}").into(),
+            domain,
+            direction,
+            max_connections: descriptor.max_connections,
+        });
+    }
+    Ok(ports)
 }
 
 fn node_to_ffi(node: NodeId) -> u64 {
@@ -379,7 +529,48 @@ pub extern "C" fn liminal_vehicle_new() -> *mut LiminalVehicle {
     };
     Box::into_raw(Box::new(LiminalVehicle {
         simulator,
+        module_types: ModuleTypeRegistry::default(),
+        last_error: String::new(),
     }))
+}
+
+/// 编译源拓扑的独立分支；保留键并复制类型注册表，不继承载荷，不修改源句柄。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_fork_topology(
+    source: *const LiminalVehicle,
+) -> *mut LiminalVehicle {
+    let Some(source) = (unsafe { source.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let Ok(simulator) = source.simulator.fork_topology() else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(LiminalVehicle {
+        simulator,
+        module_types: source.module_types.clone(),
+        last_error: String::new(),
+    }))
+}
+
+/// 在同源、已编译且不同的句柄之间复制共有节点实例的端口载荷。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_inherit_payloads(
+    target: *mut LiminalVehicle,
+    source: *const LiminalVehicle,
+) -> LiminalStatus {
+    if target.is_null() || source.is_null() {
+        return LiminalStatus::InvalidHandle;
+    }
+    if ptr::eq(target, source) {
+        return LiminalStatus::InvalidArgument;
+    }
+    let (target, source) = unsafe { (&mut *target, &*source) };
+    match target.simulator.inherit_payloads(&source.simulator) {
+        Ok(()) => LiminalStatus::Ok,
+        Err(InheritError::Unrelated) => LiminalStatus::InvalidArgument,
+        Err(InheritError::DirtyPlan) => LiminalStatus::CompileFailed,
+        Err(InheritError::IncompatibleSlot) => LiminalStatus::WrongPayload,
+    }
 }
 
 /// 释放载具句柄；允许传入空指针。
@@ -622,6 +813,316 @@ pub unsafe extern "C" fn liminal_vehicle_add_splitter(
     }
 }
 
+/// 添加宿主定义的外部模块。
+///
+/// 端口的域、方向与容量由调用方声明；库只保存拓扑能力，不解释模块行为。
+/// `module_type` 为宿主自定义标识，当前仅用于诊断。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_add_external_module(
+    vehicle: *mut LiminalVehicle,
+    module_type: u64,
+    descriptors: *const LiminalPortDescriptor,
+    descriptor_count: usize,
+    out_node: *mut u64,
+) -> LiminalStatus {
+    let ports = match unsafe { parse_port_descriptors(descriptors, descriptor_count) } {
+        Ok(ports) => ports,
+        Err(status) => return status,
+    };
+
+    unsafe {
+        push_node(vehicle, out_node, |topology| {
+            topology.add_node(ExternalModule::new(module_type, ports))
+        })
+    }
+}
+
+/// 注册模块类型；同 ID 重复注册以最后一次为准。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_register_module_type(
+    vehicle: *mut LiminalVehicle,
+    module_type: u64,
+    execution_class: i32,
+    descriptors: *const LiminalPortDescriptor,
+    descriptor_count: usize,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(execution_class) = execution_class_from_ffi(execution_class) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    let ports = match unsafe { parse_port_descriptors(descriptors, descriptor_count) } {
+        Ok(ports) => ports,
+        Err(status) => return status,
+    };
+
+    vehicle.module_types.register(ModuleTypeDesc::new(module_type, execution_class, ports));
+    LiminalStatus::Ok
+}
+
+/// 按已注册类型添加模块实例。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_add_module(
+    vehicle: *mut LiminalVehicle,
+    module_type: u64,
+    stable_id: u64,
+    out_node: *mut u64,
+) -> LiminalStatus {
+    let descriptor = {
+        let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+            return LiminalStatus::InvalidHandle;
+        };
+        let Some(descriptor) = vehicle.module_types.get(module_type) else {
+            return LiminalStatus::ModuleTypeNotFound;
+        };
+        descriptor.clone()
+    };
+
+    unsafe {
+        push_node(vehicle, out_node, |topology| {
+            topology.add_node(ExternalModule::with_metadata_and_modes(
+                descriptor.module_type,
+                stable_id,
+                descriptor.execution_class,
+                descriptor.ports,
+                descriptor.modes,
+            ))
+        })
+    }
+}
+
+/// 编译计划中的模块实例数量；需先重新编译。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_module_count(
+    vehicle: *const LiminalVehicle,
+    out_count: *mut usize,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(out_count) = (unsafe { out_count.as_mut() }) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    *out_count = vehicle.simulator.compiled().modules().len();
+    LiminalStatus::Ok
+}
+
+/// 读取编译计划中的模块实例元数据；需先重新编译。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_module(
+    vehicle: *const LiminalVehicle,
+    index: usize,
+    out_info: *mut LiminalModuleInfo,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(out_info) = (unsafe { out_info.as_mut() }) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    let Some(module) = vehicle.simulator.compiled().modules().get(index) else {
+        return LiminalStatus::IndexOutOfRange;
+    };
+
+    let metadata = module.metadata();
+    *out_info = LiminalModuleInfo {
+        node: node_to_ffi(module.node()),
+        module_type: metadata.module_type,
+        stable_id: metadata.stable_id,
+        execution_class: metadata.execution_class.as_u32(),
+        port_count: module.ports().len(),
+    };
+    LiminalStatus::Ok
+}
+
+/// 为已注册模块类型添加或替换执行模式。
+///
+/// 缺失类型返回 `ModuleTypeNotFound`；空指针或模式字段非法返回 `InvalidArgument`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_register_module_mode(
+    vehicle: *mut LiminalVehicle,
+    module_type: u64,
+    mode: *const LiminalModeDescriptor,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(mode) = (unsafe { mode.as_ref() }) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    let required_ports =
+        match unsafe { parse_port_indices(mode.required_ports, mode.required_port_count) } {
+            Ok(ports) => ports,
+            Err(status) => return status,
+        };
+    let forbidden_ports =
+        match unsafe { parse_port_indices(mode.forbidden_ports, mode.forbidden_port_count) } {
+            Ok(ports) => ports,
+            Err(status) => return status,
+        };
+    let mode = ExecutionModeDesc {
+        mode_id: mode.mode_id,
+        priority: mode.priority,
+        class_mask: mode.class_mask,
+        required_capabilities: mode.required_capabilities,
+        required_ports,
+        forbidden_ports,
+    };
+    match vehicle.module_types.register_mode(module_type, mode) {
+        Ok(()) => LiminalStatus::Ok,
+        Err(ModeRegisterError::TypeNotFound) => LiminalStatus::ModuleTypeNotFound,
+        Err(ModeRegisterError::InvalidMode | ModeRegisterError::InvalidPort) => {
+            LiminalStatus::InvalidArgument
+        }
+    }
+}
+
+/// 设置宿主能力位；需重新编译后参与模式解析。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_set_capabilities(
+    vehicle: *mut LiminalVehicle,
+    capabilities: u64,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    vehicle.simulator.set_capabilities(capabilities);
+    LiminalStatus::Ok
+}
+
+/// 查询编译计划中模块解析出的执行模式与类别掩码；未声明显式模式时模式 ID 为 0。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_module_mode(
+    vehicle: *const LiminalVehicle,
+    index: usize,
+    out_mode_id: *mut u32,
+    out_class_mask: *mut u32,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let (Some(out_mode_id), Some(out_class_mask)) =
+        (unsafe { out_mode_id.as_mut() }, unsafe { out_class_mask.as_mut() })
+    else {
+        return LiminalStatus::InvalidArgument;
+    };
+    let Some(module) = vehicle.simulator.compiled().modules().get(index) else {
+        return LiminalStatus::IndexOutOfRange;
+    };
+    *out_mode_id = module.mode_id();
+    *out_class_mask = module.class_mask();
+    LiminalStatus::Ok
+}
+
+/// 读取最近一次编译/步进失败的错误文本，返回不含结尾 NUL 的所需字节数。
+///
+/// `buffer` 非空且 `capacity` 大于 0 时写入按字符边界截断的 UTF-8 文本并补 NUL；
+/// `buffer` 为空且 `capacity` 为 0 时仅查询所需长度。无效句柄返回 0。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_last_error(
+    vehicle: *const LiminalVehicle,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> usize {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return 0;
+    };
+    let message = vehicle.last_error.as_str();
+    if buffer.is_null() {
+        return if capacity == 0 {
+            message.len()
+        } else {
+            0
+        };
+    }
+    if capacity == 0 {
+        return message.len();
+    }
+    let mut written = message.len().min(capacity - 1);
+    while written > 0 && !message.is_char_boundary(written) {
+        written -= 1;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(message.as_ptr(), buffer.cast::<u8>(), written);
+        *buffer.add(written) = 0;
+    }
+    message.len()
+}
+
+/// 查询当前状态快照的字节长度。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_state_blob_size(
+    vehicle: *const LiminalVehicle,
+    out_size: *mut usize,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(out_size) = (unsafe { out_size.as_mut() }) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    match export_state(&vehicle.simulator) {
+        Ok(bytes) => {
+            *out_size = bytes.len();
+            LiminalStatus::Ok
+        }
+        Err(_) => LiminalStatus::InvalidState,
+    }
+}
+
+/// 导出当前状态快照；`capacity` 须不小于所需大小且 `buffer` 非空。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_export_state(
+    vehicle: *const LiminalVehicle,
+    buffer: *mut u8,
+    capacity: usize,
+    out_written: *mut usize,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_ref() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let Some(out_written) = (unsafe { out_written.as_mut() }) else {
+        return LiminalStatus::InvalidArgument;
+    };
+    let bytes = match export_state(&vehicle.simulator) {
+        Ok(bytes) => bytes,
+        Err(_) => return LiminalStatus::InvalidState,
+    };
+    if buffer.is_null() || capacity < bytes.len() {
+        return LiminalStatus::InvalidArgument;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+    }
+    *out_written = bytes.len();
+    LiminalStatus::Ok
+}
+
+/// 导入状态快照；解码或结构校验失败返回 `InvalidState`，不修改运行载荷。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_import_state(
+    vehicle: *mut LiminalVehicle,
+    data: *const u8,
+    size: usize,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    if size > 0 && data.is_null() {
+        return LiminalStatus::InvalidArgument;
+    }
+    let bytes = if size == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(data, size) }
+    };
+    match import_state(&mut vehicle.simulator, bytes) {
+        Ok(()) => LiminalStatus::Ok,
+        Err(_) => LiminalStatus::InvalidState,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn liminal_vehicle_port_count(
     vehicle: *const LiminalVehicle,
@@ -733,10 +1234,20 @@ pub unsafe extern "C" fn liminal_vehicle_recompile(vehicle: *mut LiminalVehicle)
     let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
         return LiminalStatus::InvalidHandle;
     };
-    match vehicle.simulator.recompile() {
-        Ok(()) => LiminalStatus::Ok,
-        Err(_) => LiminalStatus::CompileFailed,
-    }
+    let result = vehicle.simulator.recompile();
+    finish_compile(vehicle, result)
+}
+
+/// 同步控制信号，供宿主在推进动力链前读取；不改变转速或消费外部扭矩。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn liminal_vehicle_sync_signals(
+    vehicle: *mut LiminalVehicle,
+) -> LiminalStatus {
+    let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
+        return LiminalStatus::InvalidHandle;
+    };
+    let result = vehicle.simulator.sync_signals();
+    finish_compile(vehicle, result)
 }
 
 #[unsafe(no_mangle)]
@@ -747,10 +1258,8 @@ pub unsafe extern "C" fn liminal_vehicle_step(
     let Some(vehicle) = (unsafe { vehicle.as_mut() }) else {
         return LiminalStatus::InvalidHandle;
     };
-    match vehicle.simulator.step(dt) {
-        Ok(()) => LiminalStatus::Ok,
-        Err(_) => LiminalStatus::CompileFailed,
-    }
+    let result = vehicle.simulator.step(dt);
+    finish_compile(vehicle, result)
 }
 
 #[unsafe(no_mangle)]
@@ -1024,15 +1533,19 @@ pub extern "C" fn liminal_anti_roll_force(
 mod tests {
     use super::{
         LiminalEngineCurvePoint, LiminalEngineParams, LiminalFrame, LiminalJointKind,
-        LiminalSpatialLink, LiminalStatus, LiminalTireModel, LiminalVec3, LiminalVehicle,
-        liminal_anti_roll_force, liminal_suspension_force, liminal_tire_impulse_forces,
-        liminal_vehicle_add_chassis, liminal_vehicle_add_engine,
-        liminal_vehicle_add_engine_with_params, liminal_vehicle_add_knuckle,
-        liminal_vehicle_add_suspension, liminal_vehicle_add_wheel, liminal_vehicle_connect,
-        liminal_vehicle_effective_inertia, liminal_vehicle_free, liminal_vehicle_is_dirty,
-        liminal_vehicle_new, liminal_vehicle_port, liminal_vehicle_read_omega,
-        liminal_vehicle_recompile, liminal_vehicle_spatial_link,
-        liminal_vehicle_spatial_link_count, liminal_vehicle_step, liminal_vehicle_write_signal,
+        LiminalModuleInfo, LiminalPortDescriptor, LiminalSpatialLink, LiminalStatus,
+        LiminalTireModel, LiminalVec3, LiminalVehicle, liminal_anti_roll_force,
+        liminal_suspension_force, liminal_tire_impulse_forces, liminal_vehicle_add_chassis,
+        liminal_vehicle_add_engine, liminal_vehicle_add_engine_with_params,
+        liminal_vehicle_add_external_module, liminal_vehicle_add_knuckle,
+        liminal_vehicle_add_module, liminal_vehicle_add_suspension, liminal_vehicle_add_wheel,
+        liminal_vehicle_connect, liminal_vehicle_effective_inertia, liminal_vehicle_free,
+        liminal_vehicle_is_dirty, liminal_vehicle_module, liminal_vehicle_module_count,
+        liminal_vehicle_new, liminal_vehicle_port, liminal_vehicle_port_count,
+        liminal_vehicle_read_omega, liminal_vehicle_recompile,
+        liminal_vehicle_register_module_type, liminal_vehicle_spatial_link,
+        liminal_vehicle_spatial_link_count, liminal_vehicle_step, liminal_vehicle_sync_signals,
+        liminal_vehicle_write_signal,
     };
     use std::ptr;
 
@@ -1041,6 +1554,168 @@ mod tests {
         let status = unsafe { liminal_vehicle_port(vehicle, node, index, &mut value) };
         assert_eq!(status, LiminalStatus::Ok);
         value
+    }
+
+    #[test]
+    fn sibling_swap_inherits_wheel_but_not_colliding_effector() {
+        use super::{
+            liminal_vehicle_fork_topology, liminal_vehicle_inherit_payloads,
+            liminal_vehicle_read_signal, liminal_vehicle_write_torque,
+        };
+        use LiminalStatus::Ok;
+
+        unsafe {
+            assert_eq!(super::liminal_abi_version(), 7);
+            let base = liminal_vehicle_new();
+            let mut wheel = 0;
+            assert_eq!(liminal_vehicle_add_wheel(base, 1.0, 0.0, 0.3, &mut wheel), Ok);
+            let shaft = port(base, wheel, 0);
+            let descriptor = LiminalPortDescriptor {
+                domain: 2,
+                direction: 0,
+                max_connections: 1,
+            };
+            assert_eq!(liminal_vehicle_register_module_type(base, 7, 3, &descriptor, 1), Ok);
+            assert_eq!(liminal_vehicle_recompile(base), Ok);
+            assert_eq!(liminal_vehicle_write_torque(base, shaft, 42.0), Ok);
+            assert_eq!(liminal_vehicle_step(base, 1.0), Ok);
+
+            let active = liminal_vehicle_fork_topology(base);
+            let next = liminal_vehicle_fork_topology(base);
+            let mut ids = Vec::new();
+            for (branch, value) in [(active, 0.75), (next, 0.25)] {
+                assert!(!branch.is_null());
+                assert_eq!(liminal_vehicle_is_dirty(branch), 0);
+                assert_eq!(port(branch, wheel, 0), shaft);
+                let mut omega = -1.0;
+                assert_eq!(liminal_vehicle_read_omega(branch, shaft, &mut omega), Ok);
+                assert_eq!(omega, 0.0);
+                let mut effector = 0;
+                assert_eq!(liminal_vehicle_add_module(branch, 7, 99, &mut effector), Ok);
+                assert_eq!(liminal_vehicle_recompile(branch), Ok);
+                let input = port(branch, effector, 0);
+                ids.push((effector, input));
+                assert_eq!(liminal_vehicle_write_signal(branch, input, value), Ok);
+            }
+            assert_eq!(ids[0], ids[1]);
+            let mut base_omega = 0.0;
+            assert_eq!(liminal_vehicle_read_omega(base, shaft, &mut base_omega), Ok);
+            assert_eq!(base_omega, 42.0);
+            liminal_vehicle_free(base); // Neither sibling needs the template to stay alive.
+
+            assert_eq!(liminal_vehicle_write_torque(active, shaft, 3.0), Ok);
+            assert_eq!(liminal_vehicle_step(active, 1.0), Ok);
+            assert_eq!(liminal_vehicle_write_torque(active, shaft, 8.0), Ok);
+            assert_eq!(liminal_vehicle_inherit_payloads(next, active), Ok);
+            let mut value = 0.0;
+            assert_eq!(liminal_vehicle_read_signal(next, ids[1].1, &mut value), Ok);
+            assert_eq!(value, 0.25);
+            assert_eq!(liminal_vehicle_read_omega(next, shaft, &mut value), Ok);
+            assert_eq!(value, 3.0);
+            assert_eq!(liminal_vehicle_step(next, 1.0), Ok);
+            assert_eq!(liminal_vehicle_read_omega(next, shaft, &mut value), Ok);
+            assert_eq!(value, 11.0);
+            assert_eq!(liminal_vehicle_read_omega(active, shaft, &mut value), Ok);
+            assert_eq!(value, 3.0);
+            liminal_vehicle_free(active);
+            liminal_vehicle_free(next);
+        }
+    }
+
+    #[test]
+    fn inheritance_rejects_invalid_handles_plans_and_slots_before_copying() {
+        use super::{
+            liminal_vehicle_add_splitter, liminal_vehicle_fork_topology,
+            liminal_vehicle_inherit_payloads, liminal_vehicle_read_signal,
+        };
+        use LiminalStatus::{CompileFailed, InvalidArgument, InvalidHandle, Ok, WrongPayload};
+
+        unsafe {
+            let source = liminal_vehicle_new();
+            let mut splitter = 0;
+            assert_eq!(liminal_vehicle_add_splitter(source, 1, &mut splitter), Ok);
+            let target = liminal_vehicle_fork_topology(source);
+            assert!(!target.is_null());
+            assert_eq!(liminal_vehicle_is_dirty(source), 1);
+            assert_eq!(liminal_vehicle_inherit_payloads(target, source), CompileFailed);
+            assert_eq!(liminal_vehicle_inherit_payloads(source, target), CompileFailed);
+            assert_eq!(liminal_vehicle_recompile(source), Ok);
+            let unrelated = liminal_vehicle_new();
+            assert_eq!(liminal_vehicle_inherit_payloads(target, unrelated), InvalidArgument);
+            assert_eq!(liminal_vehicle_inherit_payloads(target, target), InvalidArgument);
+            assert_eq!(liminal_vehicle_inherit_payloads(target, ptr::null()), InvalidHandle);
+            assert_eq!(liminal_vehicle_inherit_payloads(ptr::null_mut(), source), InvalidHandle);
+            assert!(liminal_vehicle_fork_topology(ptr::null()).is_null());
+
+            let first = port(source, splitter, 0);
+            let last = port(source, splitter, 1);
+            assert_eq!(liminal_vehicle_write_signal(source, first, 1.0), Ok);
+            assert_eq!(liminal_vehicle_write_signal(target, first, 0.5), Ok);
+            assert!((*source).simulator.payloads_mut().write(
+                super::port_from_ffi(last),
+                crate::payload::PortPayload::Fluid {
+                    mass_flow: 1.0
+                }
+            ));
+            assert_eq!(liminal_vehicle_inherit_payloads(target, source), WrongPayload);
+            let mut value = 0.0;
+            assert_eq!(liminal_vehicle_read_signal(target, first, &mut value), Ok);
+            assert_eq!(value, 0.5);
+            liminal_vehicle_free(unrelated);
+            liminal_vehicle_free(target);
+            liminal_vehicle_free(source);
+        }
+    }
+
+    #[test]
+    fn sync_signals_recompiles_before_propagating_through_c_abi() {
+        use super::{
+            liminal_vehicle_add_splitter, liminal_vehicle_disconnect, liminal_vehicle_read_signal,
+        };
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let (mut first, mut second) = (0, 0);
+            assert_eq!(liminal_vehicle_add_splitter(vehicle, 1, &mut first), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_add_splitter(vehicle, 1, &mut second), LiminalStatus::Ok);
+            let input = port(vehicle, first, 0);
+            let output = port(vehicle, second, 1);
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_write_signal(vehicle, input, 0.75), LiminalStatus::Ok);
+            assert_eq!(
+                liminal_vehicle_connect(
+                    vehicle,
+                    port(vehicle, first, 1),
+                    port(vehicle, second, 0),
+                    ptr::null_mut()
+                ),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_sync_signals(vehicle), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_is_dirty(vehicle), 0);
+            let mut value = 0.0;
+            assert_eq!(liminal_vehicle_read_signal(vehicle, output, &mut value), LiminalStatus::Ok);
+            assert_eq!(value, 0.75);
+
+            let mut cycle_edge = 0;
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, output, input, &mut cycle_edge),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_write_signal(vehicle, input, 0.25), LiminalStatus::Ok);
+            assert!(super::liminal_vehicle_fork_topology(vehicle).is_null());
+            assert_eq!(liminal_vehicle_is_dirty(vehicle), 1);
+            assert_eq!(liminal_vehicle_sync_signals(vehicle), LiminalStatus::CompileFailed);
+            assert_eq!(liminal_vehicle_is_dirty(vehicle), 1);
+            assert_eq!(liminal_vehicle_read_signal(vehicle, output, &mut value), LiminalStatus::Ok);
+            assert_eq!(value, 0.75);
+
+            assert_eq!(liminal_vehicle_disconnect(vehicle, cycle_edge), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_sync_signals(vehicle), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_read_signal(vehicle, output, &mut value), LiminalStatus::Ok);
+            assert_eq!(value, 0.25);
+            liminal_vehicle_free(vehicle);
+        }
     }
 
     #[test]
@@ -1081,6 +1756,266 @@ mod tests {
                 LiminalStatus::Ok
             );
             assert!(omega > 0.0);
+
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn external_module_is_registered_through_c_abi() {
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            assert!(!vehicle.is_null());
+
+            let descriptors = [
+                LiminalPortDescriptor {
+                    domain: 0,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 0,
+                    direction: 2,
+                    max_connections: 1,
+                },
+            ];
+            let mut external = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    42,
+                    descriptors.as_ptr(),
+                    descriptors.len(),
+                    &mut external
+                ),
+                LiminalStatus::Ok
+            );
+
+            let mut count = 0usize;
+            assert_eq!(
+                liminal_vehicle_port_count(vehicle, external, &mut count),
+                LiminalStatus::Ok
+            );
+            assert_eq!(count, 2);
+
+            let input_port = port(vehicle, external, 0);
+            let output_port = port(vehicle, external, 1);
+
+            let mut engine = 0u64;
+            let mut wheel = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_engine(vehicle, 100.0, 100.0, 1.0, &mut engine),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_add_wheel(vehicle, 1.0, 0.0, 0.3, &mut wheel),
+                LiminalStatus::Ok
+            );
+
+            let engine_shaft = port(vehicle, engine, 1);
+            let wheel_shaft = port(vehicle, wheel, 0);
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, engine_shaft, input_port, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, output_port, wheel_shaft, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+
+            let throttle = port(vehicle, engine, 0);
+            assert_eq!(liminal_vehicle_write_signal(vehicle, throttle, 1.0), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_step(vehicle, 0.01), LiminalStatus::Ok);
+
+            let mut omega = 0.0f32;
+            assert_eq!(
+                liminal_vehicle_read_omega(vehicle, wheel_shaft, &mut omega),
+                LiminalStatus::Ok
+            );
+            assert!(omega > 0.0);
+
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn registered_module_type_is_compiled_with_metadata() {
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            assert!(!vehicle.is_null());
+
+            let descriptors = [
+                LiminalPortDescriptor {
+                    domain: 0,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 0,
+                    direction: 2,
+                    max_connections: 1,
+                },
+            ];
+            assert_eq!(
+                liminal_vehicle_register_module_type(
+                    vehicle,
+                    1001,
+                    1,
+                    descriptors.as_ptr(),
+                    descriptors.len()
+                ),
+                LiminalStatus::Ok
+            );
+
+            let mut external = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 1001, 9001, &mut external),
+                LiminalStatus::Ok
+            );
+
+            let mut engine = 0u64;
+            let mut wheel = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_engine(vehicle, 100.0, 100.0, 1.0, &mut engine),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_add_wheel(vehicle, 1.0, 0.0, 0.3, &mut wheel),
+                LiminalStatus::Ok
+            );
+
+            let engine_shaft = port(vehicle, engine, 1);
+            let wheel_shaft = port(vehicle, wheel, 0);
+            let input_port = port(vehicle, external, 0);
+            let output_port = port(vehicle, external, 1);
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, engine_shaft, input_port, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, output_port, wheel_shaft, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+
+            let mut count = 0usize;
+            assert_eq!(liminal_vehicle_module_count(vehicle, &mut count), LiminalStatus::Ok);
+            assert_eq!(count, 1);
+
+            let mut info = LiminalModuleInfo::default();
+            assert_eq!(liminal_vehicle_module(vehicle, 0, &mut info), LiminalStatus::Ok);
+            assert_eq!(info.node, external);
+            assert_eq!(info.module_type, 1001);
+            assert_eq!(info.stable_id, 9001);
+            assert_eq!(info.execution_class, 1);
+            assert_eq!(info.port_count, 2);
+
+            let throttle = port(vehicle, engine, 0);
+            assert_eq!(liminal_vehicle_write_signal(vehicle, throttle, 1.0), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_step(vehicle, 0.01), LiminalStatus::Ok);
+
+            let mut omega = 0.0f32;
+            assert_eq!(
+                liminal_vehicle_read_omega(vehicle, wheel_shaft, &mut omega),
+                LiminalStatus::Ok
+            );
+            assert!(omega > 0.0);
+
+            let mut missing = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 9999, 0, &mut missing),
+                LiminalStatus::ModuleTypeNotFound
+            );
+            assert_eq!(
+                liminal_vehicle_register_module_type(
+                    vehicle,
+                    1002,
+                    99,
+                    descriptors.as_ptr(),
+                    descriptors.len()
+                ),
+                LiminalStatus::InvalidArgument
+            );
+
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn external_module_rejects_invalid_descriptors() {
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let mut node = 0u64;
+
+            assert_eq!(
+                liminal_vehicle_add_external_module(vehicle, 0, ptr::null(), 1, &mut node),
+                LiminalStatus::InvalidArgument
+            );
+
+            let invalid_domain = [LiminalPortDescriptor {
+                domain: 99,
+                direction: 0,
+                max_connections: 1,
+            }];
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    0,
+                    invalid_domain.as_ptr(),
+                    1,
+                    &mut node
+                ),
+                LiminalStatus::InvalidArgument
+            );
+
+            let invalid_capacity = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 0,
+                max_connections: 0,
+            }];
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    0,
+                    invalid_capacity.as_ptr(),
+                    1,
+                    &mut node
+                ),
+                LiminalStatus::InvalidArgument
+            );
+
+            let invalid_direction = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 9,
+                max_connections: 1,
+            }];
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    0,
+                    invalid_direction.as_ptr(),
+                    1,
+                    &mut node
+                ),
+                LiminalStatus::InvalidArgument
+            );
+
+            let too_many = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 0,
+                max_connections: 1,
+            }; 65];
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    0,
+                    too_many.as_ptr(),
+                    too_many.len(),
+                    &mut node
+                ),
+                LiminalStatus::InvalidArgument
+            );
 
             liminal_vehicle_free(vehicle);
         }
@@ -1221,6 +2156,7 @@ mod tests {
     #[test]
     fn null_handle_is_rejected() {
         unsafe {
+            assert_eq!(liminal_vehicle_sync_signals(ptr::null_mut()), LiminalStatus::InvalidHandle);
             assert_eq!(liminal_vehicle_step(ptr::null_mut(), 0.01), LiminalStatus::InvalidHandle);
             assert_eq!(
                 liminal_vehicle_read_omega(ptr::null(), 0, ptr::null_mut()),
@@ -1367,6 +2303,566 @@ mod tests {
                 LiminalStatus::Ok
             );
 
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn module_modes_resolve_and_query_through_c_abi() {
+        use super::{
+            LiminalModeDescriptor, liminal_vehicle_last_error, liminal_vehicle_module_mode,
+            liminal_vehicle_register_module_mode, liminal_vehicle_set_capabilities,
+        };
+        use LiminalStatus::{InvalidArgument, ModuleTypeNotFound, Ok};
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let descriptors = [
+                LiminalPortDescriptor {
+                    domain: 2,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 2,
+                    direction: 2,
+                    max_connections: 1,
+                },
+            ];
+            assert_eq!(
+                liminal_vehicle_register_module_type(
+                    vehicle,
+                    2001,
+                    3,
+                    descriptors.as_ptr(),
+                    descriptors.len()
+                ),
+                Ok
+            );
+
+            let mode = LiminalModeDescriptor {
+                required_capabilities: 0,
+                required_ports: ptr::null(),
+                required_port_count: 0,
+                forbidden_ports: ptr::null(),
+                forbidden_port_count: 0,
+                mode_id: 5,
+                priority: 10,
+                class_mask: (1 << 1) | (1 << 3),
+            };
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 9999, &mode),
+                ModuleTypeNotFound
+            );
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 2001, ptr::null()),
+                InvalidArgument
+            );
+
+            let mut invalid_id = mode;
+            invalid_id.mode_id = 0;
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 2001, &invalid_id),
+                InvalidArgument
+            );
+
+            let mut invalid_mask = mode;
+            invalid_mask.class_mask = 0;
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 2001, &invalid_mask),
+                InvalidArgument
+            );
+
+            let bad_ports = [2u32];
+            let mut invalid_port = mode;
+            invalid_port.required_ports = bad_ports.as_ptr();
+            invalid_port.required_port_count = bad_ports.len();
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 2001, &invalid_port),
+                InvalidArgument
+            );
+
+            let required = [0u32];
+            let mut valid = mode;
+            valid.required_ports = required.as_ptr();
+            valid.required_port_count = required.len();
+            assert_eq!(liminal_vehicle_register_module_mode(vehicle, 2001, &valid), Ok);
+
+            let legacy_descriptor = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 2,
+                max_connections: 1,
+            }];
+            assert_eq!(
+                liminal_vehicle_register_module_type(
+                    vehicle,
+                    2002,
+                    4,
+                    legacy_descriptor.as_ptr(),
+                    1
+                ),
+                Ok
+            );
+
+            let mut module = 0u64;
+            let mut legacy = 0u64;
+            assert_eq!(liminal_vehicle_add_module(vehicle, 2001, 100, &mut module), Ok);
+            assert_eq!(liminal_vehicle_add_module(vehicle, 2002, 101, &mut legacy), Ok);
+            let module_port = port(vehicle, module, 0);
+            let legacy_port = port(vehicle, legacy, 0);
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, module_port, legacy_port, ptr::null_mut()),
+                Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), Ok);
+            assert_eq!(liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0), 0);
+
+            let mut mode_id = 0u32;
+            let mut class_mask = 0u32;
+            assert_eq!(liminal_vehicle_module_mode(vehicle, 0, &mut mode_id, &mut class_mask), Ok);
+            assert_eq!(mode_id, 5);
+            assert_eq!(class_mask, (1 << 1) | (1 << 3));
+            let mut info = LiminalModuleInfo::default();
+            assert_eq!(liminal_vehicle_module(vehicle, 0, &mut info), Ok);
+            assert_eq!(info.execution_class, 1);
+
+            assert_eq!(liminal_vehicle_module_mode(vehicle, 1, &mut mode_id, &mut class_mask), Ok);
+            assert_eq!(mode_id, 0);
+            assert_eq!(class_mask, 1 << 4);
+
+            assert_eq!(
+                liminal_vehicle_module_mode(vehicle, 2, &mut mode_id, &mut class_mask),
+                LiminalStatus::IndexOutOfRange
+            );
+            assert_eq!(
+                liminal_vehicle_module_mode(vehicle, 0, ptr::null_mut(), &mut class_mask),
+                InvalidArgument
+            );
+            assert_eq!(
+                liminal_vehicle_module_mode(vehicle, 0, &mut mode_id, ptr::null_mut()),
+                InvalidArgument
+            );
+            assert_eq!(
+                liminal_vehicle_set_capabilities(ptr::null_mut(), 1),
+                LiminalStatus::InvalidHandle
+            );
+
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn capability_gates_mode_resolution() {
+        use super::{
+            LiminalModeDescriptor, liminal_vehicle_fork_topology, liminal_vehicle_module_mode,
+            liminal_vehicle_register_module_mode, liminal_vehicle_set_capabilities,
+        };
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let descriptors = [
+                LiminalPortDescriptor {
+                    domain: 2,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 2,
+                    direction: 2,
+                    max_connections: 1,
+                },
+            ];
+            assert_eq!(
+                liminal_vehicle_register_module_type(
+                    vehicle,
+                    3001,
+                    3,
+                    descriptors.as_ptr(),
+                    descriptors.len()
+                ),
+                LiminalStatus::Ok
+            );
+
+            let required = [0u32];
+            let high = LiminalModeDescriptor {
+                required_capabilities: 1,
+                required_ports: required.as_ptr(),
+                required_port_count: 1,
+                forbidden_ports: ptr::null(),
+                forbidden_port_count: 0,
+                mode_id: 1,
+                priority: 100,
+                class_mask: 1 << 1,
+            };
+            let fallback = LiminalModeDescriptor {
+                required_capabilities: 0,
+                mode_id: 2,
+                priority: 10,
+                class_mask: 1 << 3,
+                ..high
+            };
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 3001, &high),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 3001, &fallback),
+                LiminalStatus::Ok
+            );
+
+            let mut first = 0u64;
+            let mut second = 0u64;
+            assert_eq!(liminal_vehicle_add_module(vehicle, 3001, 1, &mut first), LiminalStatus::Ok);
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 3001, 2, &mut second),
+                LiminalStatus::Ok
+            );
+            let first_port = port(vehicle, first, 0);
+            let second_port = port(vehicle, second, 0);
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, first_port, second_port, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+
+            let mut mode_id = 0u32;
+            let mut class_mask = 0u32;
+            assert_eq!(
+                liminal_vehicle_module_mode(vehicle, 0, &mut mode_id, &mut class_mask),
+                LiminalStatus::Ok
+            );
+            assert_eq!((mode_id, class_mask), (2, 1 << 3));
+
+            assert_eq!(liminal_vehicle_set_capabilities(vehicle, 1), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+            assert_eq!(
+                liminal_vehicle_module_mode(vehicle, 0, &mut mode_id, &mut class_mask),
+                LiminalStatus::Ok
+            );
+            assert_eq!((mode_id, class_mask), (1, 1 << 1));
+
+            let fork = liminal_vehicle_fork_topology(vehicle);
+            assert!(!fork.is_null());
+            assert_eq!(
+                liminal_vehicle_module_mode(fork, 0, &mut mode_id, &mut class_mask),
+                LiminalStatus::Ok
+            );
+            assert_eq!((mode_id, class_mask), (1, 1 << 1));
+            liminal_vehicle_free(fork);
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn unresolved_and_ambiguous_modes_fail_compile_with_last_error() {
+        use super::{
+            LiminalModeDescriptor, liminal_vehicle_last_error, liminal_vehicle_register_module_mode,
+        };
+        use LiminalStatus::CompileFailed;
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let descriptor = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 2,
+                max_connections: 1,
+            }];
+            assert_eq!(
+                liminal_vehicle_register_module_type(vehicle, 4001, 3, descriptor.as_ptr(), 1),
+                LiminalStatus::Ok
+            );
+            let required = [0u32];
+            let mode = LiminalModeDescriptor {
+                required_capabilities: 0,
+                required_ports: required.as_ptr(),
+                required_port_count: 1,
+                forbidden_ports: ptr::null(),
+                forbidden_port_count: 0,
+                mode_id: 7,
+                priority: 0,
+                class_mask: 1 << 3,
+            };
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 4001, &mode),
+                LiminalStatus::Ok
+            );
+
+            let mut first = 0u64;
+            let mut second = 0u64;
+            assert_eq!(liminal_vehicle_add_module(vehicle, 4001, 1, &mut first), LiminalStatus::Ok);
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 4001, 2, &mut second),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), CompileFailed);
+            let needed = liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0);
+            assert!(needed > 0);
+            let mut buffer = [0 as std::ffi::c_char; 8];
+            assert_eq!(
+                liminal_vehicle_last_error(vehicle, buffer.as_mut_ptr(), buffer.len()),
+                needed
+            );
+            assert!(buffer[0] != 0);
+            assert!(buffer.contains(&0));
+
+            let first_port = port(vehicle, first, 0);
+            let second_port = port(vehicle, second, 0);
+            assert_eq!(
+                liminal_vehicle_connect(vehicle, first_port, second_port, ptr::null_mut()),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0), 0);
+            liminal_vehicle_free(vehicle);
+
+            let vehicle = liminal_vehicle_new();
+            assert_eq!(
+                liminal_vehicle_register_module_type(vehicle, 4002, 3, descriptor.as_ptr(), 1),
+                LiminalStatus::Ok
+            );
+            let mut mode_a = LiminalModeDescriptor {
+                required_capabilities: 0,
+                required_ports: ptr::null(),
+                required_port_count: 0,
+                forbidden_ports: ptr::null(),
+                forbidden_port_count: 0,
+                mode_id: 11,
+                priority: 5,
+                class_mask: 1 << 1,
+            };
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 4002, &mode_a),
+                LiminalStatus::Ok
+            );
+            mode_a.mode_id = 12;
+            mode_a.class_mask = 1 << 2;
+            assert_eq!(
+                liminal_vehicle_register_module_mode(vehicle, 4002, &mode_a),
+                LiminalStatus::Ok
+            );
+            let mut node = 0u64;
+            assert_eq!(liminal_vehicle_add_module(vehicle, 4002, 0, &mut node), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_recompile(vehicle), CompileFailed);
+            let needed = liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0);
+            assert!(needed > 0);
+            let mut buffer = vec![0 as std::ffi::c_char; needed + 1];
+            assert_eq!(
+                liminal_vehicle_last_error(vehicle, buffer.as_mut_ptr(), buffer.len()),
+                needed
+            );
+            let text = std::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy();
+            assert!(text.contains("11") && text.contains("12"));
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn duplicate_stable_ids_are_rejected_through_c_abi() {
+        use super::{liminal_vehicle_last_error, liminal_vehicle_remove_node};
+        use LiminalStatus::CompileFailed;
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let descriptor = [LiminalPortDescriptor {
+                domain: 2,
+                direction: 2,
+                max_connections: 1,
+            }];
+            assert_eq!(
+                liminal_vehicle_register_module_type(vehicle, 5001, 3, descriptor.as_ptr(), 1),
+                LiminalStatus::Ok
+            );
+            let mut first = 0u64;
+            let mut second = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 5001, 777, &mut first),
+                LiminalStatus::Ok
+            );
+            assert_eq!(
+                liminal_vehicle_add_module(vehicle, 5001, 777, &mut second),
+                LiminalStatus::Ok
+            );
+            assert_eq!(liminal_vehicle_recompile(vehicle), CompileFailed);
+            assert!(liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0) > 0);
+
+            assert_eq!(liminal_vehicle_remove_node(vehicle, second), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_recompile(vehicle), LiminalStatus::Ok);
+            assert_eq!(liminal_vehicle_last_error(vehicle, ptr::null_mut(), 0), 0);
+            liminal_vehicle_free(vehicle);
+        }
+    }
+
+    #[test]
+    fn state_snapshot_round_trips_and_rejects_corruption_through_c_abi() {
+        use super::{
+            liminal_vehicle_export_state, liminal_vehicle_fork_topology,
+            liminal_vehicle_import_state, liminal_vehicle_read_omega, liminal_vehicle_read_signal,
+            liminal_vehicle_state_blob_size,
+        };
+        use crate::payload::PortPayload;
+        use LiminalStatus::{InvalidArgument, InvalidHandle, InvalidState, Ok};
+
+        unsafe {
+            let vehicle = liminal_vehicle_new();
+            let descriptors = [
+                LiminalPortDescriptor {
+                    domain: 0,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 1,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 2,
+                    direction: 2,
+                    max_connections: 1,
+                },
+                LiminalPortDescriptor {
+                    domain: 3,
+                    direction: 2,
+                    max_connections: 1,
+                },
+            ];
+            let mut node = 0u64;
+            assert_eq!(
+                liminal_vehicle_add_external_module(
+                    vehicle,
+                    6001,
+                    descriptors.as_ptr(),
+                    descriptors.len(),
+                    &mut node
+                ),
+                Ok
+            );
+            let rotational_port = port(vehicle, node, 0);
+            let spatial_port = port(vehicle, node, 1);
+            let signal_port = port(vehicle, node, 2);
+            let fluid_port = port(vehicle, node, 3);
+            assert_eq!(liminal_vehicle_recompile(vehicle), Ok);
+            {
+                let payloads = (*vehicle).simulator.payloads_mut();
+                assert!(payloads.write(
+                    crate::capi::port_from_ffi(rotational_port),
+                    PortPayload::Rotational {
+                        torque: 1.5,
+                        angular_velocity: 2.5,
+                    }
+                ));
+                assert!(payloads.write(
+                    crate::capi::port_from_ffi(spatial_port),
+                    PortPayload::Spatial {
+                        translation: [1.0, 2.0, 3.0],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                    }
+                ));
+                assert!(
+                    payloads
+                        .write(crate::capi::port_from_ffi(signal_port), PortPayload::Signal(0.75))
+                );
+                assert!(payloads.write(
+                    crate::capi::port_from_ffi(fluid_port),
+                    PortPayload::Fluid {
+                        mass_flow: 0.25,
+                    }
+                ));
+            }
+
+            let mut size = 0usize;
+            assert_eq!(liminal_vehicle_state_blob_size(vehicle, &mut size), Ok);
+            let mut blob = vec![0u8; size];
+            let mut written = 0usize;
+            assert_eq!(
+                liminal_vehicle_export_state(vehicle, blob.as_mut_ptr(), blob.len(), &mut written),
+                Ok
+            );
+            assert_eq!(written, size);
+
+            assert_eq!(
+                liminal_vehicle_export_state(
+                    vehicle,
+                    blob.as_mut_ptr(),
+                    blob.len() - 1,
+                    &mut written
+                ),
+                InvalidArgument
+            );
+            assert_eq!(
+                liminal_vehicle_export_state(vehicle, ptr::null_mut(), blob.len(), &mut written),
+                InvalidArgument
+            );
+            assert_eq!(
+                liminal_vehicle_export_state(
+                    vehicle,
+                    blob.as_mut_ptr(),
+                    blob.len(),
+                    ptr::null_mut()
+                ),
+                InvalidArgument
+            );
+
+            let fork = liminal_vehicle_fork_topology(vehicle);
+            assert!(!fork.is_null());
+            assert_eq!(liminal_vehicle_import_state(fork, blob.as_ptr(), blob.len()), Ok);
+            let mut restored = vec![0u8; size];
+            let mut restored_written = 0usize;
+            assert_eq!(
+                liminal_vehicle_export_state(
+                    fork,
+                    restored.as_mut_ptr(),
+                    restored.len(),
+                    &mut restored_written
+                ),
+                Ok
+            );
+            assert_eq!(restored, blob);
+            let mut value = 0.0f32;
+            assert_eq!(liminal_vehicle_read_signal(fork, signal_port, &mut value), Ok);
+            assert_eq!(value, 0.75);
+            assert_eq!(liminal_vehicle_read_omega(fork, rotational_port, &mut value), Ok);
+            assert_eq!(value, 2.5);
+
+            let mut corrupted = blob.clone();
+            corrupted[0] ^= 0xFF;
+            assert_eq!(
+                liminal_vehicle_import_state(fork, corrupted.as_ptr(), corrupted.len()),
+                InvalidState
+            );
+            assert_eq!(liminal_vehicle_read_signal(fork, signal_port, &mut value), Ok);
+            assert_eq!(value, 0.75);
+            assert_eq!(
+                liminal_vehicle_import_state(fork, blob.as_ptr(), blob.len() - 1),
+                InvalidState
+            );
+            assert_eq!(liminal_vehicle_import_state(fork, ptr::null(), 4), InvalidArgument);
+            assert_eq!(liminal_vehicle_import_state(fork, ptr::null(), 0), InvalidState);
+            let empty = liminal_vehicle_new();
+            assert_eq!(
+                liminal_vehicle_import_state(empty, blob.as_ptr(), blob.len()),
+                InvalidState
+            );
+
+            assert_eq!(liminal_vehicle_state_blob_size(ptr::null(), &mut size), InvalidHandle);
+            assert_eq!(liminal_vehicle_state_blob_size(vehicle, ptr::null_mut()), InvalidArgument);
+            assert_eq!(
+                liminal_vehicle_export_state(
+                    ptr::null(),
+                    blob.as_mut_ptr(),
+                    blob.len(),
+                    &mut written
+                ),
+                InvalidHandle
+            );
+            assert_eq!(
+                liminal_vehicle_import_state(ptr::null_mut(), blob.as_ptr(), blob.len()),
+                InvalidHandle
+            );
+            assert_eq!(super::liminal_vehicle_last_error(ptr::null(), ptr::null_mut(), 0), 0);
+
+            liminal_vehicle_free(empty);
+            liminal_vehicle_free(fork);
             liminal_vehicle_free(vehicle);
         }
     }

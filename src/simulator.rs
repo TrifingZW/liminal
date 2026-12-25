@@ -1,6 +1,8 @@
 //! 主仿真循环：脏拓扑重编译、信号同步与 1D 动力流求解。
 
-use crate::compiler::{CompileError, CompiledVehicle, compile};
+use std::sync::Arc;
+
+use crate::compiler::{CompileError, CompiledVehicle, compile_with_capabilities};
 use crate::payload::PortPayloads;
 use crate::solver_1d;
 use crate::topology::VehicleTopology;
@@ -15,12 +17,26 @@ pub struct Simulator {
     topology: VehicleTopology,
     compiled: CompiledVehicle,
     payloads: PortPayloads,
+    capabilities: u64,
+}
+
+pub(crate) enum InheritError {
+    Unrelated,
+    DirtyPlan,
+    IncompatibleSlot,
 }
 
 impl Simulator {
-    /// 编译初始拓扑并对齐载荷槽位。
-    pub fn new(mut topology: VehicleTopology) -> Result<Self, CompileError> {
-        let compiled = compile(&topology)?;
+    /// 编译初始拓扑并对齐载荷槽位；宿主能力位默认为 0。
+    pub fn new(topology: VehicleTopology) -> Result<Self, CompileError> {
+        Self::with_capabilities(topology, 0)
+    }
+
+    fn with_capabilities(
+        mut topology: VehicleTopology,
+        capabilities: u64,
+    ) -> Result<Self, CompileError> {
+        let compiled = compile_with_capabilities(&topology, capabilities)?;
         let mut payloads = PortPayloads::new();
         payloads.rebuild(&topology);
         topology.clear_dirty();
@@ -29,7 +45,48 @@ impl Simulator {
             topology,
             compiled,
             payloads,
+            capabilities,
         })
+    }
+
+    pub(crate) fn fork_topology(&self) -> Result<Self, CompileError> {
+        Self::with_capabilities(self.topology.clone(), self.capabilities)
+    }
+
+    pub(crate) fn inherit_payloads(&mut self, source: &Self) -> Result<(), InheritError> {
+        if !self.topology.same_lineage(&source.topology) {
+            return Err(InheritError::Unrelated);
+        }
+        if self.topology.is_dirty() || source.topology.is_dirty() {
+            return Err(InheritError::DirtyPlan);
+        }
+
+        // 端口表在节点插入后固定。兄弟分支可独立分配相同的键，只有行为实例也相同才继承。
+        let shared_ports = || {
+            self.topology
+                .nodes()
+                .iter()
+                .filter_map(|(key, node)| {
+                    let other = source.topology.nodes().get(key)?;
+                    Arc::ptr_eq(&node.unit, &other.unit).then_some(&node.ports)
+                })
+                .flatten()
+                .copied()
+        };
+        // 先完整校验，再原位拷贝；物理线程无需分配或回滚暂存表。
+        for port in shared_ports() {
+            let domain = Some(self.topology.ports()[port].desc.domain);
+            if self.payloads.read(port).map(|p| p.domain()) != domain
+                || source.payloads.read(port).map(|p| p.domain()) != domain
+            {
+                return Err(InheritError::IncompatibleSlot);
+            }
+        }
+        for port in shared_ports() {
+            *self.payloads.get_mut(port).expect("validated target slot") =
+                source.payloads.read(port).expect("validated source slot");
+        }
+        Ok(())
     }
 
     /// 编辑态拓扑的只读访问。
@@ -37,7 +94,7 @@ impl Simulator {
         &self.topology
     }
 
-    /// 编辑态拓扑的可变访问；结构变更会在下一次 [`Simulator::step`] 触发重编译。
+    /// 编辑态拓扑的可变访问；结构变更会在下一次信号同步或步进时触发重编译。
     pub fn topology_mut(&mut self) -> &mut VehicleTopology {
         &mut self.topology
     }
@@ -65,24 +122,38 @@ impl Simulator {
         solver_1d::port_effective_inertia(&self.topology, &self.compiled, &self.payloads, port)
     }
 
-    /// 按当前拓扑立即重编译，并对齐载荷槽位。
+    /// 宿主能力位；参与外部模块执行模式解析。
+    pub fn capabilities(&self) -> u64 {
+        self.capabilities
+    }
+
+    /// 设置宿主能力位；需调用 [`Simulator::recompile`] 或等待脏拓扑重建以生效。
+    pub fn set_capabilities(&mut self, capabilities: u64) {
+        self.capabilities = capabilities;
+    }
+
+    /// 按当前拓扑与宿主能力立即重编译，并对齐载荷槽位。
     pub fn recompile(&mut self) -> Result<(), CompileError> {
-        self.compiled = compile(&self.topology)?;
+        self.compiled = compile_with_capabilities(&self.topology, self.capabilities)?;
         self.payloads.rebuild(&self.topology);
         self.topology.clear_dirty();
         Ok(())
     }
 
-    /// 推进一个物理帧。
-    ///
-    /// 拓扑变更时先重编译并对齐载荷槽位，再同步控制信号、推进 1D 动力流。
-    /// 空间刚体积分与轮胎接触由宿主适配层在调用本方法前后完成。
-    pub fn step(&mut self, dt: f32) -> Result<(), CompileError> {
+    /// 拓扑变更时先重编译并对齐载荷槽位，再同步控制信号；不推进 1D 动力流。
+    pub fn sync_signals(&mut self) -> Result<(), CompileError> {
         if self.topology.is_dirty() {
             self.recompile()?;
         }
 
         self.compiled.sync_signals(&mut self.payloads);
+        Ok(())
+    }
+
+    /// 同步控制信号并推进一个物理帧。
+    /// 空间刚体积分与轮胎接触由宿主适配层在调用本方法前后完成。
+    pub fn step(&mut self, dt: f32) -> Result<(), CompileError> {
+        self.sync_signals()?;
         solver_1d::step(&self.topology, &self.compiled, &mut self.payloads, dt);
         Ok(())
     }
@@ -108,6 +179,28 @@ mod tests {
             }) => angular_velocity,
             _ => panic!("端口应持有旋转载荷"),
         }
+    }
+
+    #[test]
+    fn sync_signals_preserves_pending_torque_and_angular_velocity() {
+        let mut topology = VehicleTopology::new();
+        let wheel = topology.add_node(Wheel::new(1.0, 0.0, 0.3));
+        let shaft = topology.nodes()[wheel].ports[Wheel::SHAFT_PORT];
+        let mut simulator = Simulator::new(topology).unwrap();
+        let pending = PortPayload::Rotational {
+            torque: 8.0,
+            angular_velocity: 3.0,
+        };
+        assert!(simulator.payloads_mut().write(shaft, pending));
+
+        let topology = simulator.topology_mut();
+        let engine = topology.add_node(Engine::new(100.0, 100.0, 1.0));
+        let engine_shaft = topology.nodes()[engine].ports[Engine::SHAFT_PORT];
+        topology.connect(engine_shaft, shaft).unwrap();
+
+        simulator.sync_signals().unwrap();
+        assert_eq!(simulator.payloads().read(shaft), Some(pending));
+        assert_eq!(angular_velocity(simulator.payloads(), engine_shaft), 0.0);
     }
 
     #[test]

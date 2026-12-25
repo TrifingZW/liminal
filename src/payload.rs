@@ -30,6 +30,21 @@ pub enum PortPayload {
 }
 
 impl PortPayload {
+    pub(crate) fn domain(self) -> PortDomain {
+        match self {
+            Self::Signal(_) => PortDomain::SignalScalar,
+            Self::Rotational {
+                ..
+            } => PortDomain::Rotational1D,
+            Self::Spatial {
+                ..
+            } => PortDomain::Spatial6DoF,
+            Self::Fluid {
+                ..
+            } => PortDomain::FluidFuel,
+        }
+    }
+
     /// 按物理域取零值：信号与流量为零，旋转静止，空间为单位位姿。
     pub fn zero_for(domain: PortDomain) -> Self {
         match domain {

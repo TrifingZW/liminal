@@ -34,6 +34,49 @@ pub enum PortDomain {
     FluidFuel,
 }
 
+/// 模块执行类别；库只把它写入编译计划，具体执行由宿主负责。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionClass {
+    Signal = 0,
+    Drivetrain1D = 1,
+    SpatialJoint = 2,
+    Effector = 3,
+    Constraint = 4,
+    Substance = 5,
+    Presentation = 6,
+    Composite = 7,
+}
+
+impl ExecutionClass {
+    /// 转为 C ABI 的稳定数值。
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// 由 C ABI 数值解析；未知值返回 `None`。
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Signal),
+            1 => Some(Self::Drivetrain1D),
+            2 => Some(Self::SpatialJoint),
+            3 => Some(Self::Effector),
+            4 => Some(Self::Constraint),
+            5 => Some(Self::Substance),
+            6 => Some(Self::Presentation),
+            7 => Some(Self::Composite),
+            _ => None,
+        }
+    }
+}
+
+/// 外部模块随编译计划暴露的元数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleMetadata {
+    pub module_type: u64,
+    pub stable_id: u64,
+    pub execution_class: ExecutionClass,
+}
+
 /// 端口方向与受力角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortDirection {

@@ -2,6 +2,8 @@
 //!
 //! 拓扑是编辑态数据：任何结构变更都会置脏，运行态由编译器按需重建。
 
+use std::sync::Arc;
+
 use slotmap::SlotMap;
 use smallvec::SmallVec;
 
@@ -9,8 +11,9 @@ use crate::types::{ConnectError, Edge, EdgeId, NodeId, Port, PortDirection, Port
 use crate::units::{Node, VehicleUnit};
 
 /// 多域端口图容器，持有节点、端口与边。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct VehicleTopology {
+    lineage: Arc<()>,
     nodes: SlotMap<NodeId, Node>,
     ports: SlotMap<PortId, Port>,
     edges: SlotMap<EdgeId, Edge>,
@@ -20,6 +23,10 @@ pub struct VehicleTopology {
 impl VehicleTopology {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn same_lineage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lineage, &other.lineage)
     }
 
     /// 图结构自上次编译后是否发生变更。
@@ -51,7 +58,7 @@ impl VehicleTopology {
         let node_id = self.nodes.insert_with_key(|id| Node {
             id,
             ports: SmallVec::new(),
-            unit: Box::new(unit),
+            unit: Arc::new(unit),
         });
 
         let descriptors = self.nodes[node_id].unit.port_descriptors();
