@@ -169,18 +169,38 @@
 - 空间装配：`liminal_vehicle_spatial_link(_count)` 导出运动学树，每条含关节描述、
   控制端口、`rest_pose`（子相对父）与 `pose_in_root`（子相对底盘）。
 - 端口索引（节点端口表顺序）：
+  - ExternalModule：端口索引与调用方声明顺序一致，由宿主定义语义；
   - CockpitInput：0 油门，1 转向，2 挡位，3 制动；
   - Engine：0 油门，1 轴；Gearbox：0 挡位，1 输入，2 输出；Axle：0 输入，k+1 输出；
   - Suspension：0 上挂点，1 下挂点；SteeringKnuckle：0 上，1 下，2 转向，3 制动，4 轴；
   - Wheel：0 轴，1 挂点；SignalSplitter：0 输入，k+1 输出。
+- PreSolve 在写入信号源后可调用 `liminal_vehicle_sync_signals(vehicle)`；返回 `Ok` 后即可读取本步目标端口，
+  不改变转速，也不消费已注入的扭矩。与 `step` 一样，拓扑已变更时先重编译；失败返回 `CompileFailed`，
+  不执行旧信号计划；空句柄返回 `InvalidHandle`。随后正常调用 `step`，它仍先同步信号再推进动力链。
 - 外部扭矩注入（`liminal_vehicle_write_torque`）：覆盖式写入，单步消费后清零；
   仅对处于连通组件内的端口生效。
 - 轮端等效惯量：`liminal_vehicle_effective_inertia(vehicle, port, out_inertia)`
   返回端口所在转速连通组折算到该端口的等效惯量（kg·m²）；显式轮胎力耦合应使用
   该值，锁止轴与低挡位工况下它包含传动链的折算惯量。
 - C ABI 版本：`liminal_abi_version()` 返回 `LiminalAbiVersion`；宿主应在初始化时
-  校验，头文件与静态库版本不一致时拒绝运行。当前版本为 3（P1.3 摩擦椭圆、静摩擦界
-  与地面材质字段）；版本 2 的 `friction_force` 字段已重命名为纵向/侧向椭圆界。
+  校验，头文件与静态库版本不一致时拒绝运行。当前版本为 7（执行模式与能力协商、稳定 ID 唯一性、状态快照与最近错误）；
+  版本 6 新增拓扑分支与载荷迁移；版本 5 新增 `liminal_vehicle_sync_signals`；版本 4 新增通用外部模块、类型注册表与编译模块元数据；
+  版本 3 为 P1.3 摩擦椭圆、静摩擦界与地面材质字段；版本 2 的 `friction_force` 字段已重命名为纵向/侧向椭圆界。
+- 通用外部模块：`liminal_vehicle_add_external_module(vehicle, module_type, descriptors, count, out_node)`。
+  `FLiminalPortDescriptor { domain, direction, max_connections }` 的 `domain` 取 0..3
+  （Rotational1D / Spatial6DoF / SignalScalar / FluidFuel），`direction` 取 0..2
+  （Input / Output / Bidirectional），容量须在 1..=64；外部模块最多 64 个端口。
+  端口索引按声明顺序排列；库只保存拓扑能力，模块行为由宿主执行器承担。
+- 模块类型注册：`liminal_vehicle_register_module_type(vehicle, module_type, execution_class, descriptors, count)`
+  注册类型后，`liminal_vehicle_add_module(vehicle, module_type, stable_id, out_node)` 按类型添加实例。
+  `stable_id` 由宿主分配并保证唯一，0 表示未分配；非零 `stable_id` 重复的模块在编译时以 `CompileFailed` 拒绝，
+  内置单元没有元数据，不参与唯一性校验。
+  `execution_class` 取 0..7（Signal / Drivetrain1D / SpatialJoint / Effector / Constraint /
+  Substance / Presentation / Composite）；未知类型返回 `ModuleTypeNotFound`。
+- 编译模块元数据：重新编译后，`liminal_vehicle_module_count` 与 `liminal_vehicle_module`
+  返回 `FLiminalModuleInfo { node, module_type, stable_id, execution_class, port_count }`。
+  当前仅暴露带元数据的外部模块；内置单元尚未实现该元数据。
+  `node` 为运行态节点 ID，端口索引仍通过 `liminal_vehicle_port` 读取。
 - 差速器：`liminal_vehicle_add_differential(output_count, max_torque, inertia)`，
   端口布局与 `Axle` 相同（0 输入，k+1 输出）。求解器施加开式差速约束
   `ω_in = mean(ω_out)` 并等扭矩分配输出端；限滑为输出端之间的库仑摩擦约束，
@@ -218,6 +238,69 @@
 - 所有 FFI 调用须保证同一时刻只有一个线程访问句柄（句柄非线程安全）。
 - 宿主回调模式下，句柄在游戏线程构建，随异步输入发布给物理线程后仅由物理线程访问；
   注销时的销毁按宿主生命周期规则执行（求解器命令队列或世界销毁路径），全程无并发访问。
+
+### 拓扑分支与物理线程换车（ABI 6）
+
+```c
+LiminalVehicle *liminal_vehicle_fork_topology(const LiminalVehicle *source);
+LiminalStatus liminal_vehicle_inherit_payloads(LiminalVehicle *target, const LiminalVehicle *source);
+```
+
+1. 游戏线程保留一份不含外部执行器的只读基础车。每次 `fork_topology(base)` 复制当前拓扑与类型注册表，保留节点、端口与边的键；返回独立、已编译的句柄，载荷按域初始化（不是运行态快照）。源可以是脏的；源为空或复制的拓扑无法编译时返回空指针，不修改源的计划、脏标记或载荷。
+2. 游戏线程在新句柄上添加本次执行器并 `recompile`，仅将成功编译的候选句柄移交物理线程；不要从游戏线程读取正在步进的句柄。每个成功 fork 的句柄均须独立 `liminal_vehicle_free`，不要求基础车存活。
+3. 在物理步之间，对候选执行 `inherit_payloads(candidate, active)`，**源为上一辆实际运行的车，而非基础车**。只在 `Ok` 时换入候选并退役旧句柄；首次启用无旧句柄时跳过迁移。迁移不分配、不编译、不同步信号、不步进，也不消费源的扭矩。
+4. 只复制同源拓扑中继承自同一节点实例的完整端口载荷（包括角速度与待消费扭矩）；连线可不同。独立添加的节点即使键、类型、稳定 ID 和端口索引全部相同，也保留候选自己的值。宿主执行器的私有状态不在迁移范围内。
+5. 任一空句柄返回 `InvalidHandle`；句柄相同或不同源返回 `InvalidArgument`；任一计划脏返回 `CompileFailed`；共有端口载荷缺失或域不匹配返回 `WrongPayload`。失败不会留下部分写入。调用期间须独占两个有效句柄。
+
+### 执行模式、能力协商与状态快照（ABI 7）
+
+```c
+ELiminalStatus liminal_vehicle_register_module_mode(
+    FLiminalVehicleHandle vehicle, uint64 module_type, const FLiminalModeDescriptor* mode);
+ELiminalStatus liminal_vehicle_set_capabilities(FLiminalVehicleHandle vehicle, uint64 capabilities);
+ELiminalStatus liminal_vehicle_module_mode(
+    FLiminalVehicleHandle vehicle, size_t index, uint32* out_mode_id, uint32* out_class_mask);
+size_t liminal_vehicle_last_error(FLiminalVehicleHandle vehicle, char* buffer, size_t capacity);
+ELiminalStatus liminal_vehicle_state_blob_size(FLiminalVehicleHandle vehicle, size_t* out_size);
+ELiminalStatus liminal_vehicle_export_state(
+    FLiminalVehicleHandle vehicle, uint8* buffer, size_t capacity, size_t* out_written);
+ELiminalStatus liminal_vehicle_import_state(
+    FLiminalVehicleHandle vehicle, const uint8* data, size_t size);
+```
+
+- `FLiminalModeDescriptor` 在 64 位下大小 56 字节：`RequiredCapabilities` 偏移 0，
+  `RequiredPorts` 8，`RequiredPortCount` 16，`ForbiddenPorts` 24，`ForbiddenPortCount` 32，
+  `ModeId` 40，`Priority` 44，`ClassMask` 48。端口索引按模块类型声明顺序排列，
+  指针仅在注册调用期间读取。`ModeId` 非零；`ClassMask` 非零且只允许 0..=7 位（对应执行类别）。
+  同一类型的相同 `ModeId` 重复注册时替换旧模式。
+- 注册失败：类型未注册返回 `ModuleTypeNotFound`；空指针、`ModeId` 为 0、`ClassMask` 非法、
+  端口索引越界或在同一列表内重复均返回 `InvalidArgument`。
+- 编译期模式解析：模块类型未声明任何模式时保持 ABI 6 行为（不使用显式模式，模式 ID 为 0，
+  类别掩码为 `1 << execution_class`）。声明了模式时，先收集存在至少一条边的端口索引，
+  仅保留满足以下条件的模式：所有 `RequiredPorts` 已连接、所有 `ForbiddenPorts` 未连接、
+  `RequiredCapabilities` 是宿主能力位的子集。候选按 `RequiredPorts` 数量（特异度）降序筛选，
+  再取最高 `Priority`；若无候选则编译失败（`ModeUnresolved`），若多个候选在（特异度, 优先级）上并列
+  则编译失败（`ModeAmbiguous`），绝不静默猜测。解析后最低置位决定模块的主执行类别，
+  写入 `FLiminalModuleInfo.ExecutionClass`；模式 ID 与类别掩码通过 `liminal_vehicle_module_mode` 查询。
+- 宿主能力位：`liminal_vehicle_set_capabilities` 设置 `uint64` 能力位（默认 0）；
+  设置后需调用 `liminal_vehicle_recompile`（或等待脏拓扑重建）才会重新解析模式。
+  `liminal_vehicle_fork_topology` 复制能力位与类型注册表。
+- 稳定 ID：同一编译中两个带元数据的模块使用相同非零 `stable_id` 时编译失败（`CompileFailed`）。
+- 状态快照格式 v1（小端）：魔数 `LMINSTAT`（8 字节）、`u32` 版本 = 1、`u32` 节点数；
+  随后按拓扑节点迭代顺序，每节点写入 `u32` 端口数，再按节点端口顺序逐端口写入
+  `u8` 域标签（0 Rotational1D，1 Spatial6DoF，2 SignalScalar，3 FluidFuel）与负载字段
+  （LE f32）：Rotational 为 `torque, angular_velocity`；Spatial 为 `translation[3], rotation[4]`；
+  Signal 为 `value`；Fluid 为 `mass_flow`。
+- `liminal_vehicle_state_blob_size` 查询快照字节长度；`liminal_vehicle_export_state` 要求
+  `buffer` 非空且 `capacity` 不小于所需大小，否则返回 `InvalidArgument`，不越过 `capacity` 写入。
+  导出与导入均拒绝 NaN/Inf。`liminal_vehicle_import_state` 在写入前完整校验魔数、版本、
+  节点/端口数量、端口域与有限值，并拒绝末尾多余字节；解码或结构错误统一返回
+  `InvalidState = 13`，且失败时不修改任何运行载荷。`data` 为空且 `size > 0` 返回 `InvalidArgument`。
+- 最近错误：`recompile` / `sync_signals` / `step` 失败时记录 `CompileError` 文本，成功时清空。
+  `liminal_vehicle_last_error` 写入 NUL 结尾的 UTF-8 文本（按字符边界截断到 `capacity`），
+  返回不含 NUL 的所需字节数；`buffer` 为空且 `capacity` 为 0 时仅查询长度；无效句柄返回 0。
+
+分支共享节点的只读行为与配置，不共享拓扑编辑或载荷。FFI 可构造的单元均满足该约束；Rust 自定义 `VehicleUnit` 若通过内部可变性保存仿真状态，则不能用于此分支机制，应将状态移至每个仿真器独立的载荷。
 
 ## 6. 已知限制
 
